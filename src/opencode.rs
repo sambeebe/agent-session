@@ -1,4 +1,6 @@
 //! OpenCode sessions: a SQLite database (OpenCode 1.2+), opened read-only.
+//! OpenCode 2 keeps sessions in `session_v2` (it copies the old `session`
+//! rows there) and assistant text in `session_part`.
 //! `$OPENCODE_DB`, else the newest `opencode.db` / `opencode-*.db` under
 //! `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode` (where OpenCode
 //! keeps its data on Windows too). Resumed with `opencode --session <id>`.
@@ -100,16 +102,28 @@ fn session_of((id, title, dir, updated_ms, created_ms): Row) -> Session {
     s
 }
 
-const SCAN: &str = "SELECT id, title, directory, time_updated, time_created FROM session \
-                    WHERE parent_id IS NULL AND time_archived IS NULL \
-                    ORDER BY time_updated DESC, id DESC";
+/// The sessions table: OpenCode 2's `session_v2` when there is one, which
+/// holds the older sessions too, else `session`.
+fn session_table(c: &Connection) -> &'static str {
+    if has_table(c, "session_v2") {
+        "session_v2"
+    } else {
+        "session"
+    }
+}
 
 /// Top-level, unarchived sessions (subagent children are left out), with
 /// their message counts.
 pub fn scan() -> Result<Vec<Session>, String> {
     let Some(db) = db_path() else { return Ok(Vec::new()) };
     let c = open(&db)?;
-    let mut st = c.prepare(SCAN).map_err(|e| format!("opencode: {e}"))?;
+    let sql = format!(
+        "SELECT id, title, directory, time_updated, time_created FROM {} \
+         WHERE parent_id IS NULL AND time_archived IS NULL \
+         ORDER BY time_updated DESC, id DESC",
+        session_table(&c)
+    );
+    let mut st = c.prepare(&sql).map_err(|e| format!("opencode: {e}"))?;
     let rows = st
         .query_map([], row)
         .map_err(|e| format!("opencode: {e}"))?;
@@ -165,9 +179,11 @@ fn count_messages(c: &Connection, db: &Path, sessions: &mut [Session]) {
 
 pub fn find(id: &str) -> Result<Session, String> {
     let c = connect()?.ok_or("no opencode database found")?;
-    let mut st = c
-        .prepare("SELECT id, title, directory, time_updated, time_created FROM session WHERE id = ?1 OR id LIKE ?2 ESCAPE '\\' LIMIT 2")
-        .map_err(|e| format!("opencode: {e}"))?;
+    let sql = format!(
+        "SELECT id, title, directory, time_updated, time_created FROM {} WHERE id = ?1 OR id LIKE ?2 ESCAPE '\\' LIMIT 2",
+        session_table(&c)
+    );
+    let mut st = c.prepare(&sql).map_err(|e| format!("opencode: {e}"))?;
     let prefix = format!("{}%", escape_like(id));
     let found: Vec<Session> = st
         .query_map(params![id, prefix], row)
@@ -216,24 +232,55 @@ fn has_table(c: &Connection, name: &str) -> bool {
 }
 
 /// Every user/assistant message with text, oldest first: (role, ms, body).
-/// Newer databases keep a `session_message` projection; older ones only
-/// messages and their parts.
+/// Newer databases keep a `session_message` projection, whose assistant
+/// text is in `session_part` from OpenCode 2 on; older ones only messages
+/// and their parts.
 fn all_messages(c: &Connection, id: &str) -> Result<Vec<(String, i64, String)>, String> {
     let err = |e: rusqlite::Error| format!("opencode: {e}");
     if has_table(c, "session_message") {
-        let mut st = c
-            .prepare("SELECT type, data FROM session_message WHERE session_id = ?1 AND type IN ('user','assistant') ORDER BY seq, id")
-            .map_err(err)?;
-        let out: Vec<_> = st
-            .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            .map_err(err)?
-            .flatten()
-            .filter_map(|(role, data)| {
-                let d: ProjectionData = serde_json::from_str(&data).ok()?;
-                (!d.text.trim().is_empty()).then_some((role, d.time.created, d.text))
+        let parts = has_table(c, "session_part");
+        let sql = if parts {
+            "SELECT m.id, m.type, m.data, p.data FROM session_message m \
+             LEFT JOIN session_part p ON p.message_id = m.id AND p.type = 'text' \
+             WHERE m.session_id = ?1 AND m.type IN ('user','assistant') ORDER BY m.seq, m.id, p.ordinal"
+        } else {
+            "SELECT id, type, data, NULL FROM session_message \
+             WHERE session_id = ?1 AND type IN ('user','assistant') ORDER BY seq, id"
+        };
+        let mut st = c.prepare(sql).map_err(err)?;
+        let rows = st
+            .query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, Option<String>>(3)?))
             })
-            .collect();
-        if !out.is_empty() {
+            .map_err(err)?;
+        let mut out: Vec<(String, i64, String)> = Vec::new();
+        let mut cur: Option<(String, String, i64, String)> = None; // (msg id, role, ms, body)
+        let flush = |cur: Option<(String, String, i64, String)>, out: &mut Vec<(String, i64, String)>| {
+            if let Some((_, role, ms, body)) = cur {
+                if !body.trim().is_empty() {
+                    out.push((role, ms, body));
+                }
+            }
+        };
+        for (mid, role, mdata, pdata) in rows.flatten() {
+            if cur.as_ref().map(|c| c.0 != mid).unwrap_or(true) {
+                flush(cur.take(), &mut out);
+                let d: ProjectionData = serde_json::from_str(&mdata).unwrap_or_default();
+                cur = Some((mid, role, d.time.created, d.text));
+            }
+            if let (Some(c), Some(p)) = (cur.as_mut(), pdata) {
+                if let Ok(part) = serde_json::from_str::<PartData>(&p) {
+                    if !part.text.is_empty() {
+                        if !c.3.is_empty() {
+                            c.3.push('\n');
+                        }
+                        c.3.push_str(&part.text);
+                    }
+                }
+            }
+        }
+        flush(cur.take(), &mut out);
+        if !out.is_empty() || !has_table(c, "message") {
             return Ok(out);
         }
     }
@@ -307,23 +354,31 @@ pub fn grep(query: &str, regex: bool) -> Result<HashSet<String>, String> {
     let err = |e: rusqlite::Error| format!("opencode: {e}");
     let roots: Vec<(String, String)> = if prefilter_usable(query, regex) {
         let like = format!("%{}%", escape_like(query));
-        let projection = if has_table(&c, "session_message") {
-            " OR EXISTS (SELECT 1 FROM session_message sm WHERE sm.session_id = s.id AND sm.data LIKE ?1 ESCAPE '\\')"
-        } else {
-            ""
-        };
+        let mut text = Vec::new();
+        if has_table(&c, "part") && has_table(&c, "message") {
+            text.push("EXISTS (SELECT 1 FROM part p JOIN message m ON p.message_id = m.id WHERE m.session_id = s.id AND p.data LIKE ?1 ESCAPE '\\')");
+        }
+        if has_table(&c, "session_message") {
+            text.push("EXISTS (SELECT 1 FROM session_message sm WHERE sm.session_id = s.id AND sm.data LIKE ?1 ESCAPE '\\')");
+        }
+        if has_table(&c, "session_part") {
+            text.push("EXISTS (SELECT 1 FROM session_part sp WHERE sp.session_id = s.id AND sp.type = 'text' AND sp.data LIKE ?1 ESCAPE '\\')");
+        }
+        let text: String = text.iter().map(|t| format!(" OR {t}")).collect();
         let sql = format!(
-            "SELECT id, COALESCE(title,'') FROM session s WHERE s.parent_id IS NULL AND s.time_archived IS NULL AND ( \
-             s.title LIKE ?1 ESCAPE '\\' \
-             OR EXISTS (SELECT 1 FROM part p JOIN message m ON p.message_id = m.id WHERE m.session_id = s.id AND p.data LIKE ?1 ESCAPE '\\'){projection})"
+            "SELECT id, COALESCE(title,'') FROM {} s WHERE s.parent_id IS NULL AND s.time_archived IS NULL AND ( \
+             s.title LIKE ?1 ESCAPE '\\'{text})",
+            session_table(&c)
         );
         let mut st = c.prepare(&sql).map_err(err)?;
         let rows: Vec<_> = st.query_map([like], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?.flatten().collect();
         rows
     } else {
-        let mut st = c
-            .prepare("SELECT id, COALESCE(title,'') FROM session WHERE parent_id IS NULL AND time_archived IS NULL")
-            .map_err(err)?;
+        let sql = format!(
+            "SELECT id, COALESCE(title,'') FROM {} WHERE parent_id IS NULL AND time_archived IS NULL",
+            session_table(&c)
+        );
+        let mut st = c.prepare(&sql).map_err(err)?;
         let rows: Vec<_> = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(err)?.flatten().collect();
         rows
     };
@@ -396,8 +451,44 @@ mod tests {
         std::env::set_var("OPENCODE_DB", &p2);
         let (_, msgs, _, total) = messages("ses_aaa", 30).unwrap();
         assert_eq!((total, msgs[0].2.as_str()), (1, "projected question"));
+
+        // OpenCode 2: sessions in session_v2, assistant text in session_part.
+        let p3 = std::env::temp_dir().join(format!("ccs-oc-{}-v2.db", std::process::id()));
+        let _ = std::fs::remove_file(&p3);
+        let c = Connection::open(&p3).unwrap();
+        c.execute_batch(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, title TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER);
+             CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL, title TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, time_archived INTEGER);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, type TEXT NOT NULL, seq INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL);
+             INSERT INTO session VALUES ('ses_v1only', NULL, '/tmp', 'Deleted in v2', 1, 9000, NULL);
+             INSERT INTO session_v2 VALUES ('ses_new', NULL, '/tmp', 'Shader port', 5, 6000, NULL);
+             INSERT INTO session_v2 VALUES ('ses_sub', 'ses_new', '/tmp', 'subagent', 5, 7000, NULL);
+             INSERT INTO session_message VALUES ('m1','ses_new','user',1,'{\"text\":\"port the bloom pass\",\"time\":{\"created\":50}}');
+             INSERT INTO session_message VALUES ('m2','ses_new','assistant',2,'{\"content\":[],\"time\":{\"created\":60}}');
+             INSERT INTO session_message VALUES ('m3','ses_new','idle',3,'{\"time\":{\"created\":70}}');
+             INSERT INTO session_part VALUES ('m2','ses_new',0,'reasoning','{\"type\":\"reasoning\",\"text\":\"secret\"}');
+             INSERT INTO session_part VALUES ('m2','ses_new',1,'text','{\"type\":\"text\",\"text\":\"Bloom is in\"}');
+             INSERT INTO session_part VALUES ('m2','ses_new',2,'text','{\"type\":\"text\",\"text\":\"and tonemapped\"}');",
+        )
+        .unwrap();
+        drop(c);
+        std::env::set_var("OPENCODE_DB", &p3);
+        let ss = scan().unwrap();
+        assert_eq!(ss.iter().map(|s| (s.id.as_str(), s.messages)).collect::<Vec<_>>(), [("ses_new", 2)]);
+        assert_eq!(ss[0].label, "Shader port");
+        let (head, _, started, total) = messages("ses_new", 30).unwrap();
+        assert_eq!((started, total), (50, 2));
+        assert_eq!((head[1].0.as_str(), head[1].2.as_str()), ("assistant", "Bloom is in\nand tonemapped"));
+        assert!(grep("TONEMAPPED", false).unwrap().contains("ses_new"));
+        assert!(grep("tone.apped", true).unwrap().contains("ses_new"));
+        assert!(grep("secret", false).unwrap().is_empty()); // reasoning is not searched
+        assert_eq!(find("ses_n").unwrap().id, "ses_new");
+        assert!(find("ses_v1only").is_err());
+
         std::env::remove_var("OPENCODE_DB");
         let _ = std::fs::remove_file(p);
         let _ = std::fs::remove_file(p2);
+        let _ = std::fs::remove_file(p3);
     }
 }
