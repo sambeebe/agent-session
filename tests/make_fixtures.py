@@ -124,6 +124,6 @@ c.execute("INSERT INTO part VALUES ('p1','m1','ses_7Hq2mKpLx9',?)", (json.dumps(
 c.execute("INSERT INTO message VALUES ('m2','ses_7Hq2mKpLx9',?,?)", (t1, json.dumps({'role': 'assistant', 'time': {'created': t1}})))
 c.execute("INSERT INTO part VALUES ('p2','m2','ses_7Hq2mKpLx9',?)", (json.dumps({'type': 'text', 'text': 'Bloom pass ported; textureSample needs explicit LOD'}),))
 c.execute("INSERT INTO session_message VALUES ('sm1','ses_Ab3dEf9GhJ','user',?,1)", (json.dumps({'text': 'benchmark the BPE tokenizer on 1 GB', 'time': {'created': t2}}),))
-c.execute("INSERT INTO session_message VALUES ('sm2','ses_Ab3dEf9GhJ','assistant',?,2)", (json.dumps({'text': '410 MB/s single-threaded', 'time': {'created': t2 + 1000}}),))
+c.execute("INSERT INTO session_message VALUES ('sm2','ses_Ab3dEf9GhJ','assistant',?,2)", (json.dumps({'content': [{'type': 'reasoning', 'text': 'private thoughts'}, {'type': 'text', 'text': '410 MB/s single-threaded'}], 'time': {'created': t2 + 1000}}),))
 c.commit()
 c.close()

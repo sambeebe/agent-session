@@ -1,6 +1,6 @@
 //! OpenCode sessions: a SQLite database (OpenCode 1.2+), opened read-only.
 //! OpenCode 2 keeps sessions in `session_v2` (it copies the old `session`
-//! rows there) and assistant text in `session_part`.
+//! rows there) and assistant text in `session_part` or inline in the message.
 //! `$OPENCODE_DB`, else the newest `opencode.db` / `opencode-*.db` under
 //! `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode` (where OpenCode
 //! keeps its data on Windows too). Resumed with `opencode --session <id>`.
@@ -137,9 +137,13 @@ pub fn scan() -> Result<Vec<Session>, String> {
 }
 
 const COUNT_CACHE: &str = "counts-opencode.json";
+/// Raised when what counts as a message changes, so old counts are redone.
+const COUNT_VERSION: u32 = 1;
 
 #[derive(serde::Serialize, Deserialize, Default)]
 struct CountCache {
+    #[serde(default)]
+    version: u32,
     db: String,
     /// Session id -> (its time_updated when counted, message count).
     counts: std::collections::HashMap<String, (i64, usize)>,
@@ -155,8 +159,8 @@ fn count_messages(c: &Connection, db: &Path, sessions: &mut [Session]) {
         .as_ref()
         .and_then(|f| std::fs::read(f).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(|k: &CountCache| k.db == db_key)
-        .unwrap_or(CountCache { db: db_key, ..Default::default() });
+        .filter(|k: &CountCache| k.db == db_key && k.version == COUNT_VERSION)
+        .unwrap_or(CountCache { version: COUNT_VERSION, db: db_key, ..Default::default() });
     let mut changed = false;
     for s in sessions.iter_mut() {
         match cache.counts.get(&s.id) {
@@ -224,6 +228,29 @@ struct PartData {
 struct ProjectionData {
     text: String,
     time: Time,
+    #[serde(deserialize_with = "readable_parts")]
+    content: Vec<PartData>,
+}
+
+/// The parts that can be read. One of an unknown shape is skipped, so it
+/// can't take the message's other text with it.
+fn readable_parts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PartData>, D::Error> {
+    let parts = match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Array(parts) => parts,
+        _ => Vec::new(),
+    };
+    Ok(parts.into_iter().filter_map(|p| serde_json::from_value(p).ok()).collect())
+}
+
+/// Adds a text part to a message's body, on a line of its own.
+fn push_text(body: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body.push_str(text);
 }
 
 fn has_table(c: &Connection, name: &str) -> bool {
@@ -232,9 +259,10 @@ fn has_table(c: &Connection, name: &str) -> bool {
 }
 
 /// Every user/assistant message with text, oldest first: (role, ms, body).
-/// Newer databases keep a `session_message` projection, whose assistant
-/// text is in `session_part` from OpenCode 2 on; older ones only messages
-/// and their parts.
+/// Newer databases keep a `session_message` projection. OpenCode 2 puts its
+/// assistant text in `session_part`, inline in the message's `content`, or
+/// both; they are read in that order, as OpenCode's own search does. Older
+/// databases have only messages and their parts.
 fn all_messages(c: &Connection, id: &str) -> Result<Vec<(String, i64, String)>, String> {
     let err = |e: rusqlite::Error| format!("opencode: {e}");
     if has_table(c, "session_message") {
@@ -254,9 +282,12 @@ fn all_messages(c: &Connection, id: &str) -> Result<Vec<(String, i64, String)>, 
             })
             .map_err(err)?;
         let mut out: Vec<(String, i64, String)> = Vec::new();
-        let mut cur: Option<(String, String, i64, String)> = None; // (msg id, role, ms, body)
-        let flush = |cur: Option<(String, String, i64, String)>, out: &mut Vec<(String, i64, String)>| {
-            if let Some((_, role, ms, body)) = cur {
+        let mut cur: Option<(String, String, i64, String, Vec<PartData>)> = None; // (msg id, role, ms, body, inline parts)
+        let flush = |cur: Option<(String, String, i64, String, Vec<PartData>)>, out: &mut Vec<(String, i64, String)>| {
+            if let Some((_, role, ms, mut body, content)) = cur {
+                for part in content.iter().filter(|p| p.kind == "text") {
+                    push_text(&mut body, &part.text);
+                }
                 if !body.trim().is_empty() {
                     out.push((role, ms, body));
                 }
@@ -266,16 +297,11 @@ fn all_messages(c: &Connection, id: &str) -> Result<Vec<(String, i64, String)>, 
             if cur.as_ref().map(|c| c.0 != mid).unwrap_or(true) {
                 flush(cur.take(), &mut out);
                 let d: ProjectionData = serde_json::from_str(&mdata).unwrap_or_default();
-                cur = Some((mid, role, d.time.created, d.text));
+                cur = Some((mid, role, d.time.created, d.text, d.content));
             }
             if let (Some(c), Some(p)) = (cur.as_mut(), pdata) {
                 if let Ok(part) = serde_json::from_str::<PartData>(&p) {
-                    if !part.text.is_empty() {
-                        if !c.3.is_empty() {
-                            c.3.push('\n');
-                        }
-                        c.3.push_str(&part.text);
-                    }
+                    push_text(&mut c.3, &part.text);
                 }
             }
         }
@@ -310,11 +336,8 @@ fn all_messages(c: &Connection, id: &str) -> Result<Vec<(String, i64, String)>, 
         }
         if let (Some(c), Some(p)) = (cur.as_mut(), pdata) {
             if let Ok(part) = serde_json::from_str::<PartData>(&p) {
-                if part.kind == "text" && !part.text.is_empty() {
-                    if !c.3.is_empty() {
-                        c.3.push('\n');
-                    }
-                    c.3.push_str(&part.text);
+                if part.kind == "text" {
+                    push_text(&mut c.3, &part.text);
                 }
             }
         }
@@ -486,6 +509,25 @@ mod tests {
         assert!(grep("secret", false).unwrap().is_empty()); // reasoning is not searched
         assert_eq!(find("ses_n").unwrap().id, "ses_new");
         assert!(find("ses_v1only").is_err());
+
+        // Assistant text inline in `content`, alone and next to session_part,
+        // with a part that can't be read.
+        let c = Connection::open(&p3).unwrap();
+        c.execute_batch(
+            "INSERT INTO session_v2 VALUES ('ses_inline', NULL, '/tmp', 'Inline', 5, 5000, NULL);
+             INSERT INTO session_message VALUES ('i1','ses_inline','user',1,'{\"text\":\"sort the atlas\",\"time\":{\"created\":80}}');
+             INSERT INTO session_message VALUES ('i2','ses_inline','assistant',2,'{\"content\":[{\"type\":\"reasoning\",\"text\":\"hidden\"},{\"type\":\"text\",\"text\":\"Atlas sorted\"},{\"type\":\"tool\",\"name\":\"bash\"},{\"type\":\"text\",\"text\":null},{\"type\":\"text\",\"text\":\"by height\"}],\"time\":{\"created\":90}}');
+             INSERT INTO session_message VALUES ('i3','ses_inline','assistant',3,'{\"content\":[{\"type\":\"text\",\"text\":\"second\"}],\"time\":{\"created\":95}}');
+             INSERT INTO session_part VALUES ('i3','ses_inline',0,'text','{\"type\":\"text\",\"text\":\"first\"}');",
+        )
+        .unwrap();
+        drop(c);
+        let (head, _, _, total) = messages("ses_inline", 30).unwrap();
+        assert_eq!(total, 3);
+        assert_eq!((head[1].1, head[1].2.as_str()), (90, "Atlas sorted\nby height"));
+        assert_eq!(head[2].2, "first\nsecond");
+        assert!(grep("atlas sorted", false).unwrap().contains("ses_inline"));
+        assert!(grep("hidden", false).unwrap().is_empty());
 
         std::env::remove_var("OPENCODE_DB");
         let _ = std::fs::remove_file(p);

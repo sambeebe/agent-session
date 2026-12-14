@@ -145,6 +145,8 @@ equals "$("$bin" list --color=never --grep 'add retry')" "$codex_row" \
 equals "$("$bin" list --color=never --grep 'Capped at 5')" "$codex_row" \
   "grep: a newest Codex rollout match keeps the newest session row"
 equals "$(grep_ids 'explicit LOD')" "$OC_ID " "grep: OpenCode message text"
+equals "$(grep_ids '410 MB/s')" "ses_Ab3dEf9GhJ " "grep: OpenCode 2 assistant text stored in the message"
+equals "$(grep_ids 'private thoughts')" "" "grep: OpenCode reasoning is not searched"
 equals "$(grep_ids 'no such text anywhere')" "" "grep: no match, no rows"
 
 out=$("$bin" preview --color=never --source claude "$CLAUDE_ID")
