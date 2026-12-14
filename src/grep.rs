@@ -33,6 +33,7 @@ pub enum FileKind {
 }
 
 pub enum Matcher {
+    /// Lowercased, with `\` as `/`: a path is found whichever way it was written.
     Fixed(String),
     Re(Regex),
 }
@@ -44,14 +45,14 @@ impl Matcher {
                 .map(Matcher::Re)
                 .map_err(|e| format!("invalid regex: {e}"))
         } else {
-            Ok(Matcher::Fixed(query.to_lowercase()))
+            Ok(Matcher::Fixed(query.to_lowercase().replace('\\', "/")))
         }
     }
 
     /// One piece of raw text (an OpenCode title or message).
     pub fn hits_one(&self, text: &str) -> bool {
         match self {
-            Matcher::Fixed(needle) => text.to_lowercase().contains(needle.as_str()),
+            Matcher::Fixed(needle) => contains(&text.to_lowercase(), needle),
             Matcher::Re(re) => re.is_match(text),
         }
     }
@@ -59,9 +60,18 @@ impl Matcher {
     /// `text` is the cache's form: lowercased fragments, each ended by NUL.
     fn hits(&self, text: &str) -> bool {
         match self {
-            Matcher::Fixed(needle) => text.contains(needle.as_str()),
+            Matcher::Fixed(needle) => contains(text, needle),
             Matcher::Re(re) => text.split('\0').any(|f| re.is_match(f)),
         }
+    }
+}
+
+/// Whether `text` (lowercased) has `needle`, taking `\` in it as `/`.
+fn contains(text: &str, needle: &str) -> bool {
+    if needle.contains('/') && text.contains('\\') {
+        text.replace('\\', "/").contains(needle)
+    } else {
+        text.contains(needle)
     }
 }
 
@@ -207,5 +217,21 @@ fn line_texts(line: &[u8]) -> Vec<String> {
         Vec::new()
     } else {
         vec![text]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_match_with_either_slash() {
+        let text = r"Edited C:\Dev\App\main.rs and src/lib.rs";
+        for q in [r"c:\dev\app", "C:/Dev/App/main.rs", r"src\lib.rs", "src/lib.rs", "main.rs"] {
+            let m = Matcher::new(q, false).unwrap();
+            assert!(m.hits_one(text), "{q}");
+            assert!(m.hits(&format!("{}\0", text.to_lowercase())), "{q}");
+        }
+        assert!(!Matcher::new("dev/other", false).unwrap().hits_one(text));
     }
 }

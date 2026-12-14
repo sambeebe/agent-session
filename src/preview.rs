@@ -302,7 +302,9 @@ fn render(s: &Session, e: &Excerpt, opts: &Options) -> io::Result<()> {
         .as_deref()
         .filter(|q| opts.color && !q.trim().is_empty())
         .and_then(|q| {
-            let pattern = if opts.regex { q.to_string() } else { regex::escape(q) };
+            // Either slash matches either, as in grep mode.
+            let literal = || q.split(['/', '\\']).map(regex::escape).collect::<Vec<_>>().join(r"[/\\]");
+            let pattern = if opts.regex { q.to_string() } else { literal() };
             Regex::new(&format!("(?i){pattern}")).ok()
         });
     // A message from another day than the session's last one shows its date.

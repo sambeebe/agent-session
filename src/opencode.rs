@@ -342,9 +342,10 @@ fn escape_like(s: &str) -> String {
 }
 
 /// SQLite's LIKE folds ASCII case only; for anything else (and regexes)
-/// every session is checked in Rust instead of prefiltered in SQL.
+/// every session is checked in Rust instead of prefiltered in SQL. So is a
+/// path: its slashes match either way, and `\` is escaped in the stored JSON.
 fn prefilter_usable(query: &str, regex: bool) -> bool {
-    !regex && query.is_ascii() && !query.contains(['"', '\\', '\n', '\r'])
+    !regex && query.is_ascii() && !query.contains(['"', '\\', '/', '\n', '\r'])
 }
 
 /// Ids of the sessions whose title or message text matches.

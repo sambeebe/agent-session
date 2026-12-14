@@ -22,7 +22,7 @@ const USAGE: &str = "\
 agent-session - fzf picker for Claude Code, Codex and OpenCode sessions
 
 USAGE:
-  agent-session [--source S] [--exclude-dir D] [--bind-grep K] [--bind-dir K] [--bind-fuzzy K]
+  agent-session [--source S] [--mode M] [--exclude-dir D] [--bind-grep K] [--bind-dir K] [--bind-fuzzy K]
                                                    list -> fzf -> resume
   agent-session list [--source S] [--grep Q] [--regex] [--exclude-dir D] [--json] [--limit N] [--color M]
   agent-session preview [--source S] [--query Q] [--regex] [--locator L] [--color M] <id>
@@ -33,11 +33,13 @@ USAGE:
 
   --source: claude, codex, opencode or all (default all). A harness that is
   not set up on this machine simply has no rows.
+  --mode: what typing does when the picker opens: grep (default) or fuzzy.
 
 PICKER KEYS (? or f1 in the picker shows them too):
-  typing      fuzzy-filter created / last message / msgs / harness / folder / name
+  typing      filter in the current mode; the picker opens in grep mode (--mode)
   ctrl-g      grep mode: every keystroke searches all message text
-  ctrl-o      folder mode     ctrl-f     back to fuzzy
+  ctrl-f      fuzzy mode: created / last message / msgs / harness / folder / name
+  ctrl-o      folder mode: the folder column only
   <           smaller preview >          bigger preview (remembered)
               (<, > and ? act on an empty query; otherwise they are typed)
   ctrl-y      copy the id     enter      resume
@@ -51,6 +53,7 @@ WHERE SESSIONS ARE READ FROM:
 
 ENVIRONMENT:
   AGENT_SESSION_EXCLUDE_DIR       same as --exclude-dir
+  AGENT_SESSION_MODE              same as --mode
   AGENT_SESSION_PREVIEW_MESSAGES  messages the preview shows from each end of a session (default 6)
   AGENT_SESSION_CACHE_DIR         cache folder (default %LOCALAPPDATA%\\agent-session or ~/.cache/agent-session)
 
@@ -146,7 +149,7 @@ fn real_main() -> Result<i32, String> {
     }
 
     // Global flags come before the subcommand.
-    const GLOBAL_VALUES: [&str; 5] = ["exclude-dir", "bind-grep", "bind-dir", "bind-fuzzy", "source"];
+    const GLOBAL_VALUES: [&str; 6] = ["exclude-dir", "bind-grep", "bind-dir", "bind-fuzzy", "source", "mode"];
     let mut split = 0;
     while split < args.len() && args[split].starts_with("--") {
         let name = args[split].trim_start_matches("--");
@@ -170,7 +173,7 @@ fn real_main() -> Result<i32, String> {
     let rest = &args[split..];
     let Some(cmd) = rest.first() else {
         let srcs = sources::parse_filter(global.value("source").as_deref())?;
-        return picker::run(exclude, keys(), srcs);
+        return picker::run(exclude, keys(), srcs, picker::Mode::resolve(global.value("mode"))?);
     };
     let sub = &rest[1..];
     match cmd.as_str() {
@@ -238,7 +241,7 @@ fn real_main() -> Result<i32, String> {
         "fzf-args" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let srcs = sources::parse_filter(global.value("source").as_deref())?;
-            println!("{}", serde_json::to_string(&picker::fzf_args(&exe.to_string_lossy(), &keys(), &srcs)).unwrap());
+            println!("{}", serde_json::to_string(&picker::fzf_args(&exe.to_string_lossy(), &keys(), &srcs, picker::Mode::resolve(global.value("mode"))?)).unwrap());
             Ok(0)
         }
         "help" => {

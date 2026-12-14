@@ -20,10 +20,10 @@ The list has a row per session: when it was created, when the last message was s
 
 | Key | |
 |---|---|
-| type | fuzzy-filter on created, last message, message count, harness, folder and name |
-| `ctrl-g` | grep mode: every keystroke searches all user and assistant text |
-| `ctrl-o` | folder mode: match the folder column only |
-| `ctrl-f` | back to fuzzy mode |
+| type | filter in the current mode. The picker opens in grep mode |
+| `ctrl-g` | grep mode (`grep>`): every keystroke searches all user and assistant text |
+| `ctrl-f` | fuzzy mode (`>`): fuzzy-filter on created, last message, message count, harness, folder and name |
+| `ctrl-o` | folder mode (`dir>`): match the folder column only |
 | `<` / `>` | make the preview smaller / bigger (remembered between runs) |
 | `shift-up` / `shift-down` | scroll the preview |
 | `?` / `f1` | show the keys in the preview pane |
@@ -31,6 +31,8 @@ The list has a row per session: when it was created, when the last message was s
 | `enter` | resume: `cd` to the session's folder, then run its harness's resume command |
 
 `?`, `<` and `>` act only while the query is empty. In a query they are typed like any other character.
+
+`--mode fuzzy` (or `AGENT_SESSION_MODE=fuzzy`) opens the picker in fuzzy mode instead, as upstream does.
 
 `AGENT_SESSION_PREVIEW_MESSAGES` sets how many messages the preview shows from each end (default 6).
 
@@ -42,7 +44,9 @@ Other commands: `agent-session list [--grep Q] [--json]`, `agent-session preview
 - **Speed:** agent-session is fzf's shell (`--with-shell=agent-session __sh`), so a preview or reload is one process rather than `cmd.exe` plus a process. That saves about 20 ms per cursor move and keystroke. Reloads use `reload-sync`, so the list doesn't blank and redraw on each keystroke. Previews are cached per transcript, append-aware, so a cursor move back onto a 150 MB session takes about 10 ms.
 - **Long sessions are listed.** Upstream reads only the last 64 KiB of each transcript and drops a session when that tail has no user message, which is common after big tool output or images. Here the tail grows until it finds one.
 - **`/rename` names** from Claude Code (`custom-title`) and OpenCode (the session title) are used first.
+- **Opens in grep mode**, so typing searches all message text straight away. Upstream opens in fuzzy mode; `--mode fuzzy` does that.
 - Rows show when a session was created as well as its last message. `ctrl-y` copies the session id, and the preview shows the exact resume command and the session's first messages as well as its last.
+- **Grep finds file paths written either way**: `src/main.rs` and `src\main.rs` match each other.
 - **Grep ignores `<system-reminder>` blocks**, so CLAUDE.md and memory text copied into every session doesn't match everything. Its text cache is append-aware: a session that grew gets only its new lines read.
 - `resume` and `preview` take a unique id prefix (`agent-session resume 7b6ae3ee`).
 - Left out: upstream's other sources (Pi, Grok, Kiro, Cortex, oh-my-pi) and the TOML config file. Keys come from `--bind-*` flags or `AGENT_SESSION_BIND_*` env vars.

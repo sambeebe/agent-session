@@ -50,7 +50,7 @@ export CODEX_HOME="$W/codex-home"
 export OPENCODE_DB="$W/opencode.db"
 export AGENT_SESSION_CACHE_DIR="$W/cache"
 unset AGENT_SESSION_EXCLUDE_DIR AGENT_SESSION_PREVIEW_MESSAGES XDG_DATA_HOME XDG_CACHE_HOME
-unset AGENT_SESSION_BIND_GREP AGENT_SESSION_BIND_DIR AGENT_SESSION_BIND_FUZZY
+unset AGENT_SESSION_BIND_GREP AGENT_SESSION_BIND_DIR AGENT_SESSION_BIND_FUZZY AGENT_SESSION_MODE
 unset AGENT_SESSION_BIND_COPY AGENT_SESSION_BIND_BIGGER AGENT_SESSION_BIND_SMALLER
 
 CLAUDE_ID=aaaaaaaa-1111-4222-8333-444455556666
@@ -353,6 +353,7 @@ contains "$s" "Port the shader graph to WGSL" "picker: OpenCode row"
 contains "$s" "now cap retries at five" "picker: Codex row"
 contains "$s" "Removed the duplicate redirect" "picker: preview shows messages"
 contains "$s" "? keys · ctrl-g grep" "picker: header"
+contains "$s" "grep>" "picker: opens in grep mode"
 contains "$s" "last msg" "picker: column names"
 row=$(screen | grep -F "Fix the login redirect" | head -1)
 lacks "$row" "aaaaaaaa" "picker: the row has no session id"
@@ -382,7 +383,7 @@ until_true 15 test "$(preview_rows)" -eq "$rows_before" || picker_failed "picker
 ok "picker: < makes it smaller"
 # In a query, < and > are typed, and the split stays.
 type_text "zz<>"
-see "> zz<>" "picker: < and > are typed into a query"
+see "grep> zz<>" "picker: < and > are typed into a query"
 equals "$(cat "$W/cache/ui.json")" '{"preview_height_pct":50}' "picker: typing them leaves the split alone"
 press C-u
 see "login redirect" "picker: query cleared"
@@ -417,6 +418,14 @@ gone "WGSL" "picker: typing filters the list"
 press Enter
 closed 0 "picker: enter on a Claude session exits cleanly"
 equals "$(resumed)" "claude|$proj|--resume $CLAUDE_ID" "picker: enter resumes Claude in the session's folder"
+
+open_picker --mode fuzzy
+see "login redirect" "picker --mode fuzzy: opens"
+lacks "$(screen)" "grep>" "picker --mode fuzzy: opens in fuzzy mode"
+type_text "login"
+gone "WGSL" "picker --mode fuzzy: typing fuzzy-filters the list"
+press Escape
+closed 0 "picker --mode fuzzy: esc quits"
 
 open_picker --source codex
 see "now cap retries at five" "picker --source codex: opens"

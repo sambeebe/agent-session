@@ -7,6 +7,27 @@ use crate::{list, resume, util};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// What typing does when the picker opens. The keys switch between modes
+/// either way.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Every keystroke searches all message text.
+    Grep,
+    /// fzf's fuzzy match over the row's columns.
+    Fuzzy,
+}
+
+impl Mode {
+    /// `--mode`, else AGENT_SESSION_MODE, else grep.
+    pub fn resolve(flag: Option<String>) -> Result<Mode, String> {
+        match flag.or_else(|| util::env_nonempty("AGENT_SESSION_MODE")).as_deref().map(str::trim) {
+            None | Some("grep") => Ok(Mode::Grep),
+            Some("fuzzy") => Ok(Mode::Fuzzy),
+            Some(other) => Err(format!("unknown mode: {other} (grep or fuzzy)")),
+        }
+    }
+}
+
 pub struct Keys {
     pub grep: String,
     pub dir: String,
@@ -139,10 +160,10 @@ pub fn split(delta: &str, query: Option<&str>, keys: &Keys) -> Result<(), String
 pub fn keys_text(keys: &Keys) -> String {
     let Keys { grep, dir, fuzzy, copy, bigger, smaller } = keys;
     let rows = [
-        ("type", "filter: created, last, msgs, harness, folder, name (fuzzy)"),
-        (grep.as_str(), "grep mode: search all message text"),
-        (dir.as_str(), "folder mode: match the folder only"),
-        (fuzzy.as_str(), "back to fuzzy mode"),
+        ("type", "filter in the current mode (the prompt says which)"),
+        (grep.as_str(), "grep> mode: search all message text"),
+        (dir.as_str(), "dir> mode: match the folder only"),
+        (fuzzy.as_str(), "> mode: fuzzy on created, last, msgs, harness, folder, name"),
         ("enter", "resume, in the session's own folder"),
         (copy.as_str(), "copy the session id"),
         (bigger.as_str(), "bigger preview"),
@@ -186,7 +207,7 @@ pub fn help_or_type(query: &str) -> Result<(), String> {
 ///
 /// Reloads use `reload-sync`: the old list stays up until the new one has
 /// loaded, rather than blanking and redrawing on every keystroke.
-pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src]) -> Vec<String> {
+pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src], mode: Mode) -> Vec<String> {
     let me = prefix(exe);
     let filter = sources::filter_label(srcs);
     let list = format!("{me}list --source {filter} --color=always --column-names");
@@ -219,7 +240,6 @@ pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src]) -> Vec<String> {
         format!("--preview={me}preview --source {{3}} --color=always --locator {{2}} --query {{q}} {{1}}"),
         format!("--preview-window={}", preview_window(preview_pct())),
         format!("--header=[{filter}] ? keys · {grep} grep · {dir} folder · {fuzzy} fuzzy · {smaller}/{bigger} preview size · enter resume"),
-        "--bind=start:unbind(change)".into(),
         format!("--bind=change:{}", reload(&format!("{list} --delay 40 --grep {{q}}"))),
         format!(
             "--bind={grep}:change-prompt(grep> )+disable-search+{}+rebind(change)",
@@ -240,6 +260,12 @@ pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src]) -> Vec<String> {
         format!("--bind=f1:{}", action("preview", &format!("{me}keys"))),
         "--bind=shift-up:preview-up,shift-down:preview-down".into(),
     ]);
+    // Grep mode is fzf with its own search off and a reload on each change;
+    // fuzzy mode is fzf's search with the change reload unbound.
+    match mode {
+        Mode::Grep => args.extend(["--disabled".into(), "--prompt=grep> ".into()]),
+        Mode::Fuzzy => args.push("--bind=start:unbind(change)".into()),
+    }
     args
 }
 
@@ -253,7 +279,7 @@ fn use_cmd_for_fzf_commands(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn use_cmd_for_fzf_commands(_: &mut Command) {}
 
-pub fn run(exclude: Option<String>, keys: Keys, srcs: Vec<Src>) -> Result<i32, String> {
+pub fn run(exclude: Option<String>, keys: Keys, srcs: Vec<Src>, mode: Mode) -> Result<i32, String> {
     let exe = exe()?;
     let sessions = list::load(&srcs, None, false, exclude.as_deref())?;
     let now = util::now_ms();
@@ -265,7 +291,7 @@ pub fn run(exclude: Option<String>, keys: Keys, srcs: Vec<Src>) -> Result<i32, S
     }
 
     let mut cmd = Command::new("fzf");
-    cmd.args(fzf_args(&exe, &keys, &srcs))
+    cmd.args(fzf_args(&exe, &keys, &srcs, mode))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
