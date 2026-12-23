@@ -16,6 +16,8 @@ pub struct Options {
     pub grep: Option<String>,
     pub regex: bool,
     pub exclude: Option<String>,
+    /// Only sessions that ran in the current folder.
+    pub cwd_only: bool,
     pub json: bool,
     pub limit: usize,
     pub color: bool,
@@ -78,8 +80,12 @@ pub fn column_names(color: bool) -> String {
     format!("\t\t\t{}", shown.join("\t"))
 }
 
-pub fn load(srcs: &[Src], grep: Option<&str>, regex: bool, exclude: Option<&str>) -> Result<Vec<Session>, String> {
+pub fn load(srcs: &[Src], grep: Option<&str>, regex: bool, exclude: Option<&str>, cwd_only: bool) -> Result<Vec<Session>, String> {
     let mut sessions = sources::load(srcs, grep, regex)?;
+    if cwd_only {
+        let here = std::env::current_dir().map_err(|e| format!("cannot read the current folder: {e}"))?;
+        sessions = session::filter_by_cwd(sessions, &here);
+    }
     if let Some(x) = exclude.map(str::trim).filter(|x| !x.is_empty()) {
         sessions = session::filter_out_by_dir(sessions, x);
     }
@@ -123,7 +129,7 @@ pub fn run(opts: &Options) -> Result<(), String> {
     if opts.delay_ms > 0 {
         std::thread::sleep(std::time::Duration::from_millis(opts.delay_ms));
     }
-    let mut sessions = load(&opts.sources, opts.grep.as_deref(), opts.regex, opts.exclude.as_deref())?;
+    let mut sessions = load(&opts.sources, opts.grep.as_deref(), opts.regex, opts.exclude.as_deref(), opts.cwd_only)?;
     if opts.limit > 0 {
         sessions.truncate(opts.limit);
     }

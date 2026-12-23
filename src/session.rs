@@ -541,6 +541,28 @@ pub fn filter_out_by_dir(sessions: Vec<Session>, needle: &str) -> Vec<Session> {
         .collect()
 }
 
+/// Keeps sessions that ran in `here` itself, not in a folder above or below
+/// it. Links, slashes and (where the system ignores it) case do not matter:
+/// both sides are resolved to the real folder. A folder that is gone cannot
+/// be the current one.
+pub fn filter_by_cwd(sessions: Vec<Session>, here: &Path) -> Vec<Session> {
+    let Ok(here) = here.canonicalize() else { return Vec::new() };
+    // Many sessions share a folder: ask the system about each one once.
+    let mut known: HashMap<String, bool> = HashMap::new();
+    sessions
+        .into_iter()
+        .filter(|s| {
+            if let Some(&same) = known.get(&s.cwd) {
+                return same;
+            }
+            let cwd = Path::new(&s.cwd);
+            let same = cwd.is_absolute() && cwd.canonicalize().is_ok_and(|c| c == here);
+            known.insert(s.cwd.clone(), same);
+            same
+        })
+        .collect()
+}
+
 /// The transcript's path (an OpenCode session's id, as it has no file),
 /// base64url so it is one safe TSV field and shell word.
 pub fn locator_for(s: &Session) -> String {

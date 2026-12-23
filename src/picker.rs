@@ -32,6 +32,8 @@ pub struct Keys {
     pub grep: String,
     pub dir: String,
     pub fuzzy: String,
+    /// Only the current folder's sessions, on / off.
+    pub cwd: String,
     pub copy: String,
     /// A taller preview (the preview is under the list).
     pub bigger: String,
@@ -51,6 +53,7 @@ impl Keys {
             grep: pick(grep, "AGENT_SESSION_BIND_GREP", "ctrl-g"),
             dir: pick(dir, "AGENT_SESSION_BIND_DIR", "ctrl-o"),
             fuzzy: pick(fuzzy, "AGENT_SESSION_BIND_FUZZY", "ctrl-f"),
+            cwd: pick(None, "AGENT_SESSION_BIND_CWD", "ctrl-s"),
             copy: pick(None, "AGENT_SESSION_BIND_COPY", "ctrl-y"),
             bigger: pick(None, "AGENT_SESSION_BIND_BIGGER", ">"),
             smaller: pick(None, "AGENT_SESSION_BIND_SMALLER", "<"),
@@ -155,15 +158,54 @@ pub fn split(delta: &str, query: Option<&str>, keys: &Keys) -> Result<(), String
     Ok(())
 }
 
+// ---------------------------------------------------------------- current folder only
+// fzf's key bindings are fixed command strings, so whether the filter is on
+// has to live outside them: it is on while the file this names exists. Each
+// picker has its own file, removed when it closes, so the filter is off again
+// next time and two open pickers do not affect each other.
+
+const CWD_STATE_ENV: &str = "AGENT_SESSION_CWD_STATE";
+
+fn cwd_state_file() -> Option<std::path::PathBuf> {
+    util::env_nonempty(CWD_STATE_ENV).map(Into::into)
+}
+
+/// Whether the picker this process was started by shows only the current
+/// folder's sessions. Always false outside a picker.
+pub fn cwd_only() -> bool {
+    cwd_state_file().is_some_and(|f| f.exists())
+}
+
+/// `agent-session cwd-toggle` (fzf's transform runs it): turns the filter on
+/// or off, and has fzf say so and reload the list in the mode it is in.
+pub fn cwd_toggle(keys: &Keys, srcs: &[Src]) -> Result<(), String> {
+    let Some(f) = cwd_state_file() else { return Err("cwd-toggle only works in the picker".into()) };
+    let on = !f.exists();
+    let done = if on { util::write_atomic(&f, b"") } else { std::fs::remove_file(&f) };
+    if done.is_err() {
+        println!("bell");
+        return Ok(());
+    }
+    let mut list = list_command(&prefix(&exe()?), srcs);
+    // Only grep mode searches by reloading; in the others fzf filters the
+    // whole list by the query itself.
+    if util::env_nonempty("FZF_PROMPT").is_some_and(|p| p.starts_with(GREP_PROMPT.trim_end())) {
+        list.push_str(" --grep {q}");
+    }
+    println!("{}+{}", action("change-header", &header(keys, srcs, on)), action("reload-sync", &list));
+    Ok(())
+}
+
 // ---------------------------------------------------------------- help
 
 pub fn keys_text(keys: &Keys) -> String {
-    let Keys { grep, dir, fuzzy, copy, bigger, smaller } = keys;
+    let Keys { grep, dir, fuzzy, cwd, copy, bigger, smaller } = keys;
     let rows = [
         ("type", "filter in the current mode (the prompt says which)"),
         (grep.as_str(), "grep> mode: search all message text"),
         (dir.as_str(), "dir> mode: match the folder only"),
         (fuzzy.as_str(), "> mode: fuzzy on created, last, msgs, harness, folder, name"),
+        (cwd.as_str(), "only sessions from the current folder, on / off"),
         ("enter", "resume, in the session's own folder"),
         (copy.as_str(), "copy the session id"),
         (bigger.as_str(), "bigger preview"),
@@ -198,6 +240,20 @@ pub fn help_or_type(query: &str) -> Result<(), String> {
 
 // ---------------------------------------------------------------- fzf
 
+const GREP_PROMPT: &str = "grep> ";
+
+/// The command that fills the list, without a query.
+fn list_command(me: &str, srcs: &[Src]) -> String {
+    format!("{me}list --source {} --color=always --column-names", sources::filter_label(srcs))
+}
+
+fn header(keys: &Keys, srcs: &[Src], cwd_only: bool) -> String {
+    let Keys { grep, dir, fuzzy, cwd, bigger, smaller, .. } = keys;
+    let filter = sources::filter_label(srcs);
+    let here = if cwd_only { " · this folder only" } else { "" };
+    format!("[{filter}{here}] ? keys · {grep} grep · {dir} folder · {fuzzy} fuzzy · {cwd} this folder · {smaller}/{bigger} preview size · enter resume")
+}
+
 /// The fzf arguments. Every preview, reload and copy is a command fzf hands
 /// to a shell. Starting cmd.exe for each one costs about 20 ms on Windows,
 /// on top of the process itself, per cursor move and per keystroke. So when
@@ -207,11 +263,10 @@ pub fn help_or_type(query: &str) -> Result<(), String> {
 ///
 /// Reloads use `reload-sync`: the old list stays up until the new one has
 /// loaded, rather than blanking and redrawing on every keystroke.
-pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src], mode: Mode) -> Vec<String> {
+pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src], mode: Mode, cwd_only: bool) -> Vec<String> {
     let me = prefix(exe);
-    let filter = sources::filter_label(srcs);
-    let list = format!("{me}list --source {filter} --color=always --column-names");
-    let Keys { grep, dir, fuzzy, copy, bigger, smaller } = keys;
+    let list = list_command(&me, srcs);
+    let Keys { grep, dir, fuzzy, cwd, copy, bigger, smaller } = keys;
     let mut args: Vec<String> = Vec::new();
     if self_shell(exe) {
         args.push(format!("--with-shell={exe} __sh"));
@@ -239,10 +294,10 @@ pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src], mode: Mode) -> Vec<String>
         "--color=hl:-1:reverse,hl+:-1:reverse".into(),
         format!("--preview={me}preview --source {{3}} --color=always --locator {{2}} --query {{q}} {{1}}"),
         format!("--preview-window={}", preview_window(preview_pct())),
-        format!("--header=[{filter}] ? keys · {grep} grep · {dir} folder · {fuzzy} fuzzy · {smaller}/{bigger} preview size · enter resume"),
+        format!("--header={}", header(keys, srcs, cwd_only)),
         format!("--bind=change:{}", reload(&format!("{list} --delay 40 --grep {{q}}"))),
         format!(
-            "--bind={grep}:change-prompt(grep> )+disable-search+{}+rebind(change)",
+            "--bind={grep}:change-prompt({GREP_PROMPT})+disable-search+{}+rebind(change)",
             reload(&format!("{list} --grep {{q}}"))
         ),
         format!(
@@ -253,6 +308,7 @@ pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src], mode: Mode) -> Vec<String>
             "--bind={fuzzy}:change-prompt(> )+enable-search+change-nth(1,2,3,4,5,6)+{}+unbind(change)",
             reload(&list)
         ),
+        format!("--bind={cwd}:{}", transform(&format!("{me}--source {} cwd-toggle", sources::filter_label(srcs)))),
         format!("--bind={copy}:{}", action("execute-silent", &format!("{me}copy {{1}}"))),
         format!("--bind={bigger}:{}", transform(&format!("{me}split +{SPLIT_STEP} {{q}}"))),
         format!("--bind={smaller}:{}", transform(&format!("{me}split -{SPLIT_STEP} {{q}}"))),
@@ -263,7 +319,7 @@ pub fn fzf_args(exe: &str, keys: &Keys, srcs: &[Src], mode: Mode) -> Vec<String>
     // Grep mode is fzf with its own search off and a reload on each change;
     // fuzzy mode is fzf's search with the change reload unbound.
     match mode {
-        Mode::Grep => args.extend(["--disabled".into(), "--prompt=grep> ".into()]),
+        Mode::Grep => args.extend(["--disabled".into(), format!("--prompt={GREP_PROMPT}")]),
         Mode::Fuzzy => args.push("--bind=start:unbind(change)".into()),
     }
     args
@@ -279,9 +335,9 @@ fn use_cmd_for_fzf_commands(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn use_cmd_for_fzf_commands(_: &mut Command) {}
 
-pub fn run(exclude: Option<String>, keys: Keys, srcs: Vec<Src>, mode: Mode) -> Result<i32, String> {
+pub fn run(exclude: Option<String>, keys: Keys, srcs: Vec<Src>, mode: Mode, cwd_only: bool) -> Result<i32, String> {
     let exe = exe()?;
-    let sessions = list::load(&srcs, None, false, exclude.as_deref())?;
+    let sessions = list::load(&srcs, None, false, exclude.as_deref(), cwd_only)?;
     let now = util::now_ms();
     let mut rows = list::column_names(true);
     rows.push('\n');
@@ -290,8 +346,21 @@ pub fn run(exclude: Option<String>, keys: Keys, srcs: Vec<Src>, mode: Mode) -> R
         rows.push('\n');
     }
 
+    let cwd_state = util::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("cwd-only-{}", std::process::id()));
+    let _ = std::fs::remove_file(&cwd_state); // left by a killed picker with this process id
+    if cwd_only {
+        util::write_atomic(&cwd_state, b"").map_err(|e| format!("--cwd: {}: {e}", cwd_state.display()))?;
+    }
+
     let mut cmd = Command::new("fzf");
-    cmd.args(fzf_args(&exe, &keys, &srcs, mode))
+    cmd.args(fzf_args(&exe, &keys, &srcs, mode, cwd_only))
+        .env(CWD_STATE_ENV, &cwd_state)
+        // Keys given as flags, for the header the toggle redraws.
+        .env("AGENT_SESSION_BIND_GREP", &keys.grep)
+        .env("AGENT_SESSION_BIND_DIR", &keys.dir)
+        .env("AGENT_SESSION_BIND_FUZZY", &keys.fuzzy)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
@@ -310,8 +379,10 @@ pub fn run(exclude: Option<String>, keys: Keys, srcs: Vec<Src>, mode: Mode) -> R
     let writer = std::thread::spawn(move || {
         let _ = stdin.write_all(rows.as_bytes());
     });
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    let out = child.wait_with_output().map_err(|e| e.to_string());
     let _ = writer.join();
+    let _ = std::fs::remove_file(&cwd_state);
+    let out = out?;
 
     let picked = String::from_utf8_lossy(&out.stdout);
     let line = picked.lines().next().unwrap_or("").trim_end_matches('\r');

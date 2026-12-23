@@ -51,6 +51,7 @@ export OPENCODE_DB="$W/opencode.db"
 export AGENT_SESSION_CACHE_DIR="$W/cache"
 unset AGENT_SESSION_EXCLUDE_DIR AGENT_SESSION_PREVIEW_MESSAGES XDG_DATA_HOME XDG_CACHE_HOME
 unset AGENT_SESSION_BIND_GREP AGENT_SESSION_BIND_DIR AGENT_SESSION_BIND_FUZZY AGENT_SESSION_MODE
+unset AGENT_SESSION_BIND_CWD AGENT_SESSION_CWD_STATE
 unset AGENT_SESSION_BIND_COPY AGENT_SESSION_BIND_BIGGER AGENT_SESSION_BIND_SMALLER
 
 CLAUDE_ID=aaaaaaaa-1111-4222-8333-444455556666
@@ -148,6 +149,20 @@ equals "$(grep_ids 'explicit LOD')" "$OC_ID " "grep: OpenCode message text"
 equals "$(grep_ids '410 MB/s')" "ses_Ab3dEf9GhJ " "grep: OpenCode 2 assistant text stored in the message"
 equals "$(grep_ids 'private thoughts')" "" "grep: OpenCode reasoning is not searched"
 equals "$(grep_ids 'no such text anywhere')" "" "grep: no match, no rows"
+
+# --cwd: the folder itself, not the ones above or below it.
+mkdir -p "$proj/sub"
+cwd_ids() { (cd "$1" && shift && "$bin" list --color=never "$@" | cut -f1 | tr '\n' ' '); }
+equals "$(cwd_ids "$proj" --cwd)" "$CLAUDE_ID $OC_ID $CODEX_A $CODEX_B $HOSTILE_ID " \
+  "--cwd: sessions of all three harnesses that ran in the current folder"
+equals "$(cwd_ids "$proj")" "$ids" "--cwd: off by default"
+equals "$(cwd_ids "$W" --cwd)" "" "--cwd: not sessions from a folder below"
+equals "$(cwd_ids "$proj/sub" --cwd)" "" "--cwd: not sessions from a folder above"
+equals "$(cwd_ids "$proj" --cwd --grep backoff)" "$CODEX_A " "--cwd: together with --grep"
+if [ "$windows" = 0 ]; then
+  ln -s "$proj" "$W/link"
+  equals "$(cwd_ids "$W/link" --cwd --source claude)" "$CLAUDE_ID $HOSTILE_ID " "--cwd: through a link to the folder"
+fi
 
 out=$("$bin" preview --color=never --source claude "$CLAUDE_ID")
 contains "$out" "$CLAUDE_ID" "preview: session id"
@@ -303,14 +318,14 @@ echo "      fzf $(fzf --version), $(tmux -V)"
 tm() { tmux -L "$sock" -f /dev/null "$@"; }
 screen() { tm capture-pane -p -t picker 2>/dev/null || true; }
 # open_picker [arguments]: the picker in a terminal of $COLS x $ROWS,
-# 240 x 40 unless set.
+# 240 x 40 unless set, started in $DIR.
 open_picker() {
   tm kill-server 2>/dev/null || true
   rm -f "$W/exit"
   reset_resumed
   # The sleep keeps the terminal up after the picker ends, so what it
   # printed on the way out can still be read.
-  tm new-session -d -s picker -x "${COLS:-240}" -y "${ROWS:-40}" \
+  tm new-session -d -s picker -x "${COLS:-240}" -y "${ROWS:-40}" -c "${DIR:-$PWD}" \
     "'$bin' $*; echo \$? > '$W/exit'; sleep 120"
 }
 # line_of <text>: the screen line it is first on, counting from 1.
@@ -458,6 +473,42 @@ see "login redirect" "picker: opens again"
 press Escape
 closed 0 "picker: esc quits"
 equals "$(resumed)" "" "picker: esc starts nothing"
+
+# ctrl-s: only the current folder's sessions, in every mode.
+DIR="$proj" open_picker --bind-dir ctrl-x
+see "Benchmark the tokenizer" "this folder: off when the picker opens"
+press C-s
+gone "Benchmark the tokenizer" "this folder: ctrl-s hides sessions from other folders"
+see "[all · this folder only]" "this folder: the header says it is on"
+see "ctrl-x folder" "this folder: the header keeps keys set with flags"
+see "login redirect" "this folder: this folder's sessions stay"
+type_text "tokenizer"
+gone "login redirect" "this folder: grep still filters"
+lacks "$(screen)" "Benchmark" "this folder: grep does not bring other folders back"
+press C-s
+see "Benchmark the tokenizer" "this folder: ctrl-s again shows every folder, with the query kept"
+lacks "$(screen)" "login redirect" "this folder: and still filtered by the query"
+press C-u
+press C-f
+see "login redirect" "this folder: fuzzy mode, every folder"
+press C-s
+gone "Benchmark the tokenizer" "this folder: works in fuzzy mode"
+press C-x
+see "dir>" "this folder: folder mode"
+see "login redirect" "this folder: stays on across modes"
+lacks "$(screen)" "Benchmark" "this folder: other folders stay hidden across modes"
+press Escape
+closed 0 "this folder: esc quits"
+equals "$(find "$W/cache" -name 'cwd-only-*')" "" "this folder: nothing is left behind"
+
+DIR="$proj" open_picker --cwd
+see "[all · this folder only]" "--cwd: the picker opens with the filter on"
+see "login redirect" "--cwd: lists this folder's sessions"
+lacks "$(screen)" "Benchmark" "--cwd: leaves out other folders"
+press C-s
+see "Benchmark the tokenizer" "--cwd: ctrl-s turns it off"
+press Escape
+closed 0 "--cwd: esc quits"
 
 # FZF_DEFAULT_OPTS can shrink fzf (--height) or move it into a tmux popup
 # (--tmux); the picker takes the whole terminal regardless.

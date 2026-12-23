@@ -24,6 +24,7 @@ The list has a row per session: when it was created, when the last message was s
 | `ctrl-g` | grep mode (`grep>`): every keystroke searches all user and assistant text |
 | `ctrl-f` | fuzzy mode (`>`): fuzzy-filter on created, last message, message count, harness, folder and name |
 | `ctrl-o` | folder mode (`dir>`): match the folder column only |
+| `ctrl-s` | show only sessions that ran in the current folder, on / off (off when the picker opens) |
 | `<` / `>` | make the preview smaller / bigger (remembered between runs) |
 | `shift-up` / `shift-down` | scroll the preview |
 | `?` / `f1` | show the keys in the preview pane |
@@ -33,6 +34,8 @@ The list has a row per session: when it was created, when the last message was s
 `?`, `<` and `>` act only while the query is empty. In a query they are typed like any other character.
 
 `--mode fuzzy` (or `AGENT_SESSION_MODE=fuzzy`) opens the picker in fuzzy mode instead, as upstream does.
+
+`--cwd` opens the picker with only the current folder's sessions, as if `ctrl-s` had been pressed. Sessions from the folders above and below it are left out. `agent-session list --cwd` does the same for the plain list.
 
 `AGENT_SESSION_PREVIEW_MESSAGES` sets how many messages the preview shows from each end (default 6).
 

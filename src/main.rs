@@ -22,9 +22,9 @@ const USAGE: &str = "\
 agent-session - fzf picker for Claude Code, Codex and OpenCode sessions
 
 USAGE:
-  agent-session [--source S] [--mode M] [--exclude-dir D] [--bind-grep K] [--bind-dir K] [--bind-fuzzy K]
+  agent-session [--source S] [--mode M] [--cwd] [--exclude-dir D] [--bind-grep K] [--bind-dir K] [--bind-fuzzy K]
                                                    list -> fzf -> resume
-  agent-session list [--source S] [--grep Q] [--regex] [--exclude-dir D] [--json] [--limit N] [--color M]
+  agent-session list [--source S] [--grep Q] [--regex] [--cwd] [--exclude-dir D] [--json] [--limit N] [--color M]
   agent-session preview [--source S] [--query Q] [--regex] [--locator L] [--color M] <id>
   agent-session resume [--source S] [--locator L] <id|prefix>      resume in the session's folder
   agent-session resume-spec [--source S] [--locator L] <id|prefix> what resume would run, as JSON
@@ -34,16 +34,19 @@ USAGE:
   --source: claude, codex, opencode or all (default all). A harness that is
   not set up on this machine simply has no rows.
   --mode: what typing does when the picker opens: grep (default) or fuzzy.
+  --cwd: only sessions that ran in the current folder (off by default; ctrl-s
+  in the picker turns it on and off).
 
 PICKER KEYS (? or f1 in the picker shows them too):
   typing      filter in the current mode; the picker opens in grep mode (--mode)
   ctrl-g      grep mode: every keystroke searches all message text
   ctrl-f      fuzzy mode: created / last message / msgs / harness / folder / name
   ctrl-o      folder mode: the folder column only
+  ctrl-s      only sessions from the current folder, on / off
   <           smaller preview >          bigger preview (remembered)
               (<, > and ? act on an empty query; otherwise they are typed)
   ctrl-y      copy the id     enter      resume
-  Rebind: --bind-* flags, or AGENT_SESSION_BIND_GREP / _DIR / _FUZZY / _COPY / _BIGGER / _SMALLER.
+  Rebind: --bind-* flags, or AGENT_SESSION_BIND_GREP / _DIR / _FUZZY / _CWD / _COPY / _BIGGER / _SMALLER.
 
 WHERE SESSIONS ARE READ FROM:
   claude    $CLAUDE_CONFIG_DIR/projects, default ~/.claude/projects
@@ -156,7 +159,7 @@ fn real_main() -> Result<i32, String> {
         split += if GLOBAL_VALUES.contains(&name) { 2 } else { 1 };
     }
     let split = split.min(args.len());
-    let global = parse(&args[..split], &GLOBAL_VALUES, &["help", "version"])?;
+    let global = parse(&args[..split], &GLOBAL_VALUES, &["help", "version", "cwd"])?;
     if global.flag("help") {
         print!("{USAGE}");
         return Ok(0);
@@ -173,7 +176,7 @@ fn real_main() -> Result<i32, String> {
     let rest = &args[split..];
     let Some(cmd) = rest.first() else {
         let srcs = sources::parse_filter(global.value("source").as_deref())?;
-        return picker::run(exclude, keys(), srcs, picker::Mode::resolve(global.value("mode"))?);
+        return picker::run(exclude, keys(), srcs, picker::Mode::resolve(global.value("mode"))?, global.flag("cwd"));
     };
     let sub = &rest[1..];
     match cmd.as_str() {
@@ -181,13 +184,14 @@ fn real_main() -> Result<i32, String> {
             let a = parse(
                 sub,
                 &["grep", "exclude-dir", "limit", "color", "delay", "source"],
-                &["regex", "json", "no-color", "column-names"],
+                &["regex", "json", "no-color", "column-names", "cwd"],
             )?;
             list::run(&list::Options {
                 sources: sources::parse_filter(a.value("source").or(global.value("source")).as_deref())?,
                 grep: a.value("grep"),
                 regex: a.flag("regex"),
                 exclude: a.value("exclude-dir").or(exclude),
+                cwd_only: a.flag("cwd") || global.flag("cwd") || picker::cwd_only(),
                 json: a.flag("json"),
                 limit: a.value("limit").map(|v| v.parse().map_err(|_| "--limit must be a number >= 0")).transpose()?.unwrap_or(0),
                 color: color_on(&a),
@@ -233,6 +237,10 @@ fn real_main() -> Result<i32, String> {
             picker::split(sub.first().map(String::as_str).unwrap_or("0"), sub.get(1).map(String::as_str), &keys())?;
             Ok(0)
         }
+        "cwd-toggle" => {
+            picker::cwd_toggle(&keys(), &sources::parse_filter(global.value("source").as_deref())?)?;
+            Ok(0)
+        }
         "help-or-type" => {
             picker::help_or_type(sub.first().map(String::as_str).unwrap_or(""))?;
             Ok(0)
@@ -241,7 +249,7 @@ fn real_main() -> Result<i32, String> {
         "fzf-args" => {
             let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             let srcs = sources::parse_filter(global.value("source").as_deref())?;
-            println!("{}", serde_json::to_string(&picker::fzf_args(&exe.to_string_lossy(), &keys(), &srcs, picker::Mode::resolve(global.value("mode"))?)).unwrap());
+            println!("{}", serde_json::to_string(&picker::fzf_args(&exe.to_string_lossy(), &keys(), &srcs, picker::Mode::resolve(global.value("mode"))?, global.flag("cwd"))).unwrap());
             Ok(0)
         }
         "help" => {
